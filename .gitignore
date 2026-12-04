@@ -1,0 +1,7 @@
+__pycache__/
+*.pyc
+.wifi-homeguard-known.json
+known_devices.json
+wifi-homeguard-report-*.txt
+wifi-homeguard-report-*.json
+reports/
