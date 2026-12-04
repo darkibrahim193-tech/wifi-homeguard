@@ -39,11 +39,14 @@ import os
 import re
 import shutil
 import socket
+import ssl
 import subprocess
 import sys
 import time
+import urllib.error
+import urllib.parse
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable, Iterable, Optional
@@ -431,11 +434,22 @@ def port_risk(port: int) -> tuple:
 
 
 def tcp_connect(ip: str, port: int, timeout: float = 1.0) -> bool:
-    """One plain TCP connect. True if the port accepts a connection."""
+    """One plain TCP connect. True if the port accepts a connection.
+
+    ConnectionRefusedError is re-raised on purpose: a refusal is a
+    clear answer from the host (it proves the host is reachable),
+    which is different from a timeout or no answer at all. Callers
+    that only care about open/closed must catch it (scan_ports does).
+    Other OSErrors (timeout, unreachable, ...) return False.
+    """
     try:
         with socket.create_connection((ip, port), timeout=timeout):
             return True
-    except OSError:
+    except ConnectionRefusedError:
+        raise
+    except (OSError, OverflowError):
+        # OverflowError: port outside 0-65535 (socket raises it,
+        # it is not an OSError subclass).
         return False
 
 
@@ -445,8 +459,10 @@ def check_router_reachable(
     timeout: float = 1.5,
 ) -> tuple:
     """Return (reachable, latency_ms). A refused connection still
-    proves the router answered, so raw socket errors are inspected
-    in the default path via a direct connect attempt."""
+    proves the router answered (tcp_connect re-raises
+    ConnectionRefusedError for exactly this check), so a refusal
+    counts as reachable. The ping fallback runs only when no port
+    gave a clear answer (all timeouts / no reply)."""
     start = time.monotonic()
     for port in (80, 443, 53):
         try:
@@ -454,9 +470,9 @@ def check_router_reachable(
                 return True, round((time.monotonic() - start) * 1000, 1)
         except ConnectionRefusedError:
             return True, round((time.monotonic() - start) * 1000, 1)
-        except OSError:
+        except (OSError, OverflowError):
             continue
-    # Default connector swallows errors; fall back to ping if present.
+    # No clear TCP answer; fall back to ping if present.
     if connector is tcp_connect and ping_host(ip, timeout=2):
         return True, round((time.monotonic() - start) * 1000, 1)
     return False, None
@@ -485,10 +501,17 @@ def scan_ports(
     validate_router_ip(ip)
     open_ports = []
     for port in ports:
-        if connector(ip, int(port), timeout):
-            service, severity, deduction, remediation = port_risk(int(port))
+        try:
+            port_number = int(port)
+            is_open = connector(ip, port_number, timeout)
+        except (OSError, ValueError, OverflowError):
+            # Refused / timed out / bad port value: not open.
+            # One bad port must never crash the whole scan.
+            continue
+        if is_open:
+            service, severity, deduction, remediation = port_risk(port_number)
             open_ports.append({
-                "port": int(port),
+                "port": port_number,
                 "service": service,
                 "severity": severity,
                 "deduction": deduction,
@@ -523,16 +546,24 @@ BRAND_PATTERNS = [
     ("Ruijie", ["ruijie", "reyee"]),
     ("Cudy", ["cudy"]),
     ("Netis", ["netis"]),
-    ("Tenda", ["tenda"]),
 ]
 
 
 def fingerprint_brand(title: str = "", server: str = "",
                       headers: Optional[dict] = None,
                       body: str = "") -> tuple:
-    """Return (brand, evidence). Unknown when there is no evidence."""
+    """Return (brand, evidence). Unknown when there is no evidence.
+    Non-string inputs are treated as no evidence, never a crash."""
+    if not isinstance(title, str):
+        title = ""
+    if not isinstance(server, str):
+        server = ""
+    if not isinstance(body, str):
+        body = ""
+    if not isinstance(headers, dict):
+        headers = {}
     header_text = " ".join(
-        f"{k}: {v}" for k, v in (headers or {}).items())
+        f"{k}: {v}" for k, v in headers.items())
     haystacks = [
         ("page title", title or ""),
         ("Server header", server or ""),
@@ -552,42 +583,114 @@ def fingerprint_brand(title: str = "", server: str = "",
     return "Unknown", "No brand evidence in the router web page/headers"
 
 
+REDIRECT_STATUSES = (301, 302, 303, 307, 308)
+MAX_REDIRECTS = 3
+
+
+def _redirect_target(scheme: str, ip: str, port: int, path: str,
+                     location: str) -> Optional[tuple]:
+    """Resolve a Location header to (scheme, ip, port, path), or
+    None when it must not be followed. Only http/https redirects to
+    a private RFC1918 IP literal are followed: hostnames are refused
+    (no DNS lookup, so no DNS-rebinding to a public address) and
+    public IPs are refused via validate_router_ip."""
+    base = f"{scheme}://{ip}:{port}{path}"
+    joined = urllib.parse.urljoin(base, (location or "").strip())
+    try:
+        parsed = urllib.parse.urlparse(joined)
+        target_port = parsed.port
+    except ValueError:
+        return None
+    target_scheme = (parsed.scheme or "").lower()
+    if target_scheme not in ("http", "https"):
+        return None
+    host = parsed.hostname or ""
+    try:
+        target_ip = validate_router_ip(host)
+    except ValueError:
+        return None
+    if target_port is None:
+        target_port = 443 if target_scheme == "https" else 80
+    if not 1 <= target_port <= 65535:
+        return None
+    target_path = parsed.path or "/"
+    if parsed.query:
+        target_path = f"{target_path}?{parsed.query}"
+    return target_scheme, target_ip, target_port, target_path
+
+
 def fetch_router_http(ip: str, timeout: float = 3.0) -> dict:
-    """GET / from the router admin page. No login, no credentials,
-    no following redirects to non-private addresses."""
+    """GET / from the router admin page. No login, no credentials.
+    Follows at most MAX_REDIRECTS redirects (many routers redirect
+    HTTP to HTTPS or to a login page), but only to private RFC1918
+    destinations - see _redirect_target."""
     validate_router_ip(ip)
     result = {"title": "", "server": "", "headers": {}, "body": "",
               "status": None, "port": None}
-    for port in (80, 8080):
-        conn = None
-        try:
-            conn = http.client.HTTPConnection(ip, port, timeout=timeout)
-            conn.request("GET", "/", headers={
-                "User-Agent": f"WiFi-HomeGuard/{VERSION} (defensive checker)",
-                "Accept": "text/html",
-            })
-            response = conn.getresponse()
-            raw = response.read(65536)
-            result["status"] = response.status
-            result["port"] = port
-            result["headers"] = {k: v for k, v in response.getheaders()}
-            result["server"] = response.getheader("Server", "") or ""
-            text = raw.decode("utf-8", errors="ignore")
-            result["body"] = text
-            match = re.search(r"<title[^>]*>(.*?)</title>", text,
-                              re.IGNORECASE | re.DOTALL)
-            if match:
-                result["title"] = re.sub(r"\s+", " ", match.group(1)).strip()
-            if result["title"] or result["server"] or text:
-                return result
-        except (OSError, http.client.HTTPException):
-            continue
-        finally:
-            if conn is not None:
-                try:
-                    conn.close()
-                except Exception:
-                    pass
+    redirects_followed = 0
+    for start_port in (80, 8080):
+        scheme, target_ip, port, path = "http", ip, start_port, "/"
+        for _hop in range(MAX_REDIRECTS + 1):
+            conn = None
+            try:
+                if scheme == "https":
+                    # Fingerprint only: no credentials or user data
+                    # are sent, and router certificates are almost
+                    # always self-signed for an IP address, so the
+                    # certificate cannot be verified here. The page
+                    # is used as brand evidence, never trusted.
+                    context = ssl.create_default_context()
+                    context.check_hostname = False
+                    context.verify_mode = ssl.CERT_NONE
+                    conn = http.client.HTTPSConnection(
+                        target_ip, port, timeout=timeout, context=context)
+                else:
+                    conn = http.client.HTTPConnection(
+                        target_ip, port, timeout=timeout)
+                conn.request("GET", path, headers={
+                    "User-Agent": f"WiFi-HomeGuard/{VERSION} "
+                                  "(defensive checker)",
+                    "Accept": "text/html",
+                })
+                response = conn.getresponse()
+                raw = response.read(65536)
+                result["status"] = response.status
+                result["port"] = port
+                result["headers"] = {k: v for k, v in response.getheaders()}
+                result["server"] = response.getheader("Server", "") or ""
+                text = raw.decode("utf-8", errors="ignore")
+                result["body"] = text
+                result["title"] = ""
+                match = re.search(r"<title[^>]*>(.*?)</title>", text,
+                                  re.IGNORECASE | re.DOTALL)
+                if match:
+                    result["title"] = re.sub(
+                        r"\s+", " ", match.group(1)).strip()
+                location = response.getheader("Location", "") or ""
+                if (response.status in REDIRECT_STATUSES and location
+                        and redirects_followed < MAX_REDIRECTS):
+                    target = _redirect_target(
+                        scheme, target_ip, port, path, location)
+                    if target is not None:
+                        redirects_followed += 1
+                        scheme, target_ip, port, path = target
+                        continue
+                    # Redirect to a non-private / unsupported
+                    # destination: do not follow it. Keep this
+                    # response as the evidence.
+                break
+            except (OSError, ValueError, http.client.HTTPException):
+                # ValueError: malformed redirect path (spaces or
+                # control characters) rejected by http.client.
+                break
+            finally:
+                if conn is not None:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+        if result["title"] or result["server"] or result["body"]:
+            return result
     return result
 
 
@@ -665,6 +768,8 @@ def parse_proc_net_arp(text: str) -> list:
         ip, _hw, flags, mac = parts[0], parts[1], parts[2], parts[3]
         if mac == "00:00:00:00:00:00" or flags == "0x0":
             continue
+        if not MAC_RE.fullmatch(mac):
+            continue
         normalized = normalize_mac(mac)
         devices.append(Device(ip=ip, mac=normalized,
                               vendor=mac_vendor(normalized), source="arp"))
@@ -678,9 +783,14 @@ def parse_ip_neigh(text: str) -> list:
         parts = line.split()
         if len(parts) < 5 or "lladdr" not in parts:
             continue
-        ip = parts[0]
-        mac = parts[parts.index("lladdr") + 1]
         if "FAILED" in parts or "INCOMPLETE" in parts:
+            continue
+        lladdr_index = parts.index("lladdr")
+        if lladdr_index + 1 >= len(parts):
+            continue
+        ip = parts[0]
+        mac = parts[lladdr_index + 1]
+        if not MAC_RE.fullmatch(mac):
             continue
         normalized = normalize_mac(mac)
         devices.append(Device(ip=ip, mac=normalized,
@@ -728,8 +838,12 @@ def ping_sweep(router_ip: str,
 
 
 def merge_devices(arp_devices: list, sweep_ips: list) -> list:
-    """Merge ARP devices with sweep results, de-duplicated by IP/MAC."""
-    by_ip = {d.ip: d for d in arp_devices}
+    """Merge ARP devices with sweep results, de-duplicated by IP/MAC.
+    Input Device objects are copied, never mutated: the caller's
+    list keeps its original source values. Entries that are not
+    Device objects are ignored instead of crashing the merge."""
+    by_ip = {d.ip: replace(d) for d in arp_devices
+             if isinstance(d, Device) and isinstance(d.ip, str) and d.ip}
     for ip in sweep_ips:
         if ip in by_ip:
             if by_ip[ip].source == "arp":
@@ -772,7 +886,9 @@ def save_known_devices(devices: list, path: Path = DEFAULT_KNOWN_FILE) -> list:
         "saved_at": datetime.now(timezone.utc).isoformat(),
         "macs": macs,
     }
-    Path(path).write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(json.dumps(payload, indent=2), encoding="utf-8")
     return macs
 
 
@@ -943,7 +1059,7 @@ def parse_wpa_output(text: str) -> Optional[str]:
     lowered = (text or "").lower()
     if "wpa3" in lowered or "sae" in lowered:
         return "WPA3"
-    if "wpa2" in lowered or "rsn" in lowered:
+    if "wpa2" in lowered or re.search(r"\brsn\b", lowered):
         return "WPA2"
     if "wep" in lowered:
         return "WEP"
@@ -1005,18 +1121,23 @@ def download_speed_mbps(url: str = SPEED_TEST_URL,
     data - the caller MUST warn the user about data use first."""
     import urllib.request
     open_url = opener or urllib.request.urlopen
-    request = urllib.request.Request(
-        url, headers={"User-Agent": f"WiFi-HomeGuard/{VERSION}"})
     downloaded = 0
     start = time.monotonic()
     try:
+        request = urllib.request.Request(
+            url, headers={"User-Agent": f"WiFi-HomeGuard/{VERSION}"})
         with open_url(request, timeout=timeout) as response:
             while downloaded < max_bytes:
                 chunk = response.read(min(65536, max_bytes - downloaded))
                 if not chunk:
                     break
                 downloaded += len(chunk)
-    except Exception:
+    except (OSError, urllib.error.URLError, ValueError,
+            http.client.HTTPException):
+        # Network/URL failures only. KeyboardInterrupt and SystemExit
+        # are BaseExceptions and were never caught here, and real
+        # programming errors should surface instead of hiding as a
+        # silent "speed test failed".
         return None
     seconds = time.monotonic() - start
     if downloaded == 0 or seconds <= 0:
@@ -1138,12 +1259,21 @@ def build_findings(report: Report) -> list:
             "Confirm you are on your home WiFi and the router IP is "
             "correct, then run the check again.", 10))
     for entry in report.open_ports:
+        if not isinstance(entry, dict):
+            continue
+        try:
+            deduction = int(entry.get("deduction", 0))
+        except (TypeError, ValueError):
+            deduction = 0
         findings.append(Finding(
-            entry["severity"],
-            f"Port {entry['port']} open ({entry['service']})",
-            f"TCP connect to {report.router_ip}:{entry['port']} "
-            "succeeded.",
-            entry["remediation"], entry["deduction"]))
+            str(entry.get("severity", "MEDIUM")),
+            f"Port {entry.get('port', '?')} open "
+            f"({entry.get('service', 'Unknown service')})",
+            f"TCP connect to {report.router_ip}:"
+            f"{entry.get('port', '?')} succeeded.",
+            str(entry.get("remediation",
+                          "Disable this service if you do not need it.")),
+            deduction))
     if report.router_reachable and not report.open_ports:
         findings.append(Finding(
             "OK", "No dangerous ports found open",
@@ -1290,16 +1420,29 @@ def export_report(report: Report, fmt: str = "txt",
     """Write TXT and/or JSON report. Returns written file paths."""
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
-    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
-    written = []
+    # Microseconds plus a counter suffix: two exports in the same
+    # second (or even the same microsecond) never overwrite each
+    # other.
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
+    extensions = []
     if fmt in ("txt", "both"):
-        path = output_dir / f"wifi-homeguard-report-{stamp}.txt"
-        path.write_text(render_report_text(report), encoding="utf-8")
-        written.append(path)
+        extensions.append("txt")
     if fmt in ("json", "both"):
-        path = output_dir / f"wifi-homeguard-report-{stamp}.json"
-        path.write_text(json.dumps(report_to_dict(report), indent=2),
-                        encoding="utf-8")
+        extensions.append("json")
+    suffix = ""
+    counter = 0
+    while any((output_dir / f"wifi-homeguard-report-{stamp}{suffix}.{ext}")
+              .exists() for ext in extensions):
+        counter += 1
+        suffix = f"-{counter}"
+    written = []
+    for ext in extensions:
+        path = output_dir / f"wifi-homeguard-report-{stamp}{suffix}.{ext}"
+        if ext == "txt":
+            path.write_text(render_report_text(report), encoding="utf-8")
+        else:
+            path.write_text(json.dumps(report_to_dict(report), indent=2),
+                            encoding="utf-8")
         written.append(path)
     return written
 
@@ -1317,7 +1460,9 @@ def run_full_scan(
     probe_funcs: Optional[dict] = None,
 ) -> Optional[Report]:
     """Full defensive check. Authorization runs before ANY probe;
-    answering 'n' returns None with zero probes sent."""
+    answering 'n' returns None with zero probes sent. Each probe is
+    isolated: if one fails, a warning is shown, that step uses a
+    safe default, and the report is still produced."""
     probes = {
         "detect_gateway": detect_gateway,
         "reachable": check_router_reachable,
@@ -1331,34 +1476,57 @@ def run_full_scan(
     if probe_funcs:
         probes.update(probe_funcs)
 
+    def warn(step: str, exc: Exception) -> None:
+        print_func(paint(
+            f"Warning: {step} check failed ({exc}); continuing "
+            "with no result for that step.", YELLOW))
+
     if not require_authorization(authorized, input_func, print_func):
         return None
 
     if router_ip:
         router_ip = validate_router_ip(router_ip)
     else:
-        router_ip = probes["detect_gateway"]()
+        try:
+            detected = probes["detect_gateway"]()
+            router_ip = validate_router_ip(detected) if detected else None
+        except Exception as exc:
+            warn("gateway detection", exc)
+            router_ip = None
         if not router_ip:
             router_ip = ask_router_ip(input_func, print_func)
             if not router_ip:
                 print_func("No router IP given. Stopping - nothing was probed "
                            "beyond local gateway detection.")
                 return None
-        else:
-            router_ip = validate_router_ip(router_ip)
 
     report = Report(router_ip=router_ip,
                     generated_at=datetime.now(timezone.utc).isoformat())
     print_func(f"Router IP: {router_ip}")
-    reachable, latency = probes["reachable"](router_ip)
+    try:
+        reachable, latency = probes["reachable"](router_ip)
+        reachable = bool(reachable)
+    except Exception as exc:
+        warn("router reachable", exc)
+        reachable, latency = False, None
     report.router_reachable = reachable
     report.router_latency_ms = latency
     print_func(f"Router answers: {'yes' if reachable else 'no'}"
                + (f" ({latency} ms)" if latency is not None else ""))
 
     if reachable:
-        report.open_ports = probes["scan_ports"](router_ip)
-        http_info = probes["fetch_http"](router_ip)
+        try:
+            report.open_ports = list(probes["scan_ports"](router_ip) or [])
+        except Exception as exc:
+            warn("port scan", exc)
+            report.open_ports = []
+        try:
+            http_info = probes["fetch_http"](router_ip) or {}
+            if not isinstance(http_info, dict):
+                raise TypeError("fetch_http did not return a dict")
+        except Exception as exc:
+            warn("router web page", exc)
+            http_info = {}
         brand, evidence = fingerprint_brand(
             title=http_info.get("title", ""),
             server=http_info.get("server", ""),
@@ -1368,12 +1536,20 @@ def run_full_scan(
         report.brand_evidence = evidence
         print_func(f"Router brand: {brand} ({evidence})")
 
-    arp_devices = probes["arp_devices"]()
+    try:
+        arp_devices = list(probes["arp_devices"]() or [])
+    except Exception as exc:
+        warn("connected devices", exc)
+        arp_devices = []
     sweep_ips = []
     if sweep:
         print_func("Ping-sweeping the home /24 network "
                    "(assumes a /24 home subnet)...")
-        sweep_ips = probes["sweep"](router_ip)
+        try:
+            sweep_ips = list(probes["sweep"](router_ip) or [])
+        except Exception as exc:
+            warn("ping sweep", exc)
+            sweep_ips = []
     report.devices = merge_devices(arp_devices, sweep_ips)
 
     known = load_known_devices(known_file)
@@ -1381,10 +1557,19 @@ def run_full_scan(
         report.new_devices, _missing = diff_known_devices(
             report.devices, known)
 
-    resolvers, dns_ok = probes["dns"]()
-    report.dns_resolvers = resolvers
-    report.dns_resolution_ok = dns_ok
-    report.wpa_type = probes["wpa"]()
+    try:
+        resolvers, dns_ok = probes["dns"]()
+        report.dns_resolvers = list(resolvers or [])
+        report.dns_resolution_ok = dns_ok
+    except Exception as exc:
+        warn("DNS", exc)
+        report.dns_resolvers = []
+        report.dns_resolution_ok = None
+    try:
+        report.wpa_type = probes["wpa"]()
+    except Exception as exc:
+        warn("WiFi security type", exc)
+        report.wpa_type = None
 
     report.findings = build_findings(report)
     report.score = compute_score(report.findings)
@@ -1426,17 +1611,20 @@ def action_password_check(input_func=input, print_func=print,
 
 def action_speed_test(authorized: bool = False, input_func=input,
                       print_func=print) -> Optional[dict]:
+    """Speed test with a data-use warning. --authorize (authorized)
+    skips the Continue prompt; the warning is always shown."""
     print_func("This downloads up to about 5 MB of test data and")
     print_func("contacts a public speed-test server. It uses your")
     print_func("internet data. The result is approximate.")
-    try:
-        answer = input_func("Continue? (y/n): ")
-    except (EOFError, KeyboardInterrupt):
-        print_func("\nCancelled. Nothing was downloaded.")
-        return None
-    if str(answer).strip().lower() not in ("y", "yes"):
-        print_func("Cancelled. Nothing was downloaded.")
-        return None
+    if not authorized:
+        try:
+            answer = input_func("Continue? (y/n): ")
+        except (EOFError, KeyboardInterrupt):
+            print_func("\nCancelled. Nothing was downloaded.")
+            return None
+        if str(answer).strip().lower() not in ("y", "yes"):
+            print_func("Cancelled. Nothing was downloaded.")
+            return None
     ping = internet_ping_ms()
     print_func(f"Internet ping (approx): "
                f"{ping if ping is not None else 'no answer'}"
@@ -1603,7 +1791,8 @@ def build_parser() -> argparse.ArgumentParser:
                              "prompt, never stored)")
     parser.add_argument("--speed", action="store_true",
                         help="internet ping + approximate speed test "
-                             "(downloads ~5 MB, asks first)")
+                             "(downloads ~5 MB; asks first unless "
+                             "--authorize is given)")
     parser.add_argument("--guide", choices=["wps", "firmware"],
                         help="print a hardening guide")
     parser.add_argument("--report", choices=["txt", "json", "both"],
