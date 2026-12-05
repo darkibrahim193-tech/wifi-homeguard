@@ -1,0 +1,33 @@
+# WiFi-HomeGuard offline MAC vendor (OUI) table - optional.
+# This small file ships with the tool. For a much larger table,
+# replace it with the official IEEE oui.txt from
+# https://standards-oui.ieee.org/oui/oui.txt
+# (download it yourself; WiFi-HomeGuard never downloads anything).
+# Supported line formats:
+#   00-0C-42   (hex)        MikroTik
+#   000C42     (base 16)    MikroTik
+#   00:0C:42 MikroTik
+00:0C:42 MikroTik
+00:14:6C Netgear
+00:17:F2 Apple
+00:1B:11 D-Link
+00:1B:21 Intel
+00:1C:42 Parallels (virtual machine)
+00:1D:60 ASUS
+00:50:56 VMware (virtual machine)
+00:E0:4C Realtek
+00:E0:FC Huawei
+08:00:27 VirtualBox (virtual machine)
+24:0A:C4 Espressif (ESP32/ESP8266 device)
+30:AE:A4 Espressif (ESP32/ESP8266 device)
+3C:15:C2 Apple
+4C:5E:0C MikroTik
+50:C7:BF TP-Link
+64:09:80 Xiaomi
+84:CC:A8 Espressif (ESP32/ESP8266 device)
+A4:83:E7 Apple
+B8:27:EB Raspberry Pi
+C8:3A:35 Tenda
+DC:A6:32 Raspberry Pi
+E4:5F:01 Raspberry Pi
+F0:18:98 Apple

@@ -10,7 +10,7 @@
 
 ![Python](https://img.shields.io/badge/python-3.8%2B-blue)
 ![License](https://img.shields.io/badge/license-MIT-green)
-![Version](https://img.shields.io/badge/version-3.0.0-orange)
+![Version](https://img.shields.io/badge/version-3.2.0-orange)
 [![GitHub](https://img.shields.io/badge/GitHub-darkibrahim193--tech-black?logo=github)](https://github.com/darkibrahim193-tech)
 
 ```
@@ -30,7 +30,7 @@ Website   : https://darkibrahim193-tech.github.io/
    \ V  V / | |  _| | |_____|  _  | (_) | | | | | |  __/
     \_/\_/  |_|_|   |_|     |_| |_|\___/|_| |_| |_|\___|
                  G U A R D                              
-        Home Router Security Checker  v3.0.0
+        Home Router Security Checker  v3.2.0
 ```
 
 **WiFi-HomeGuard** checks your **own** home router and home network
@@ -67,6 +67,10 @@ Defensive only, by design:
 | 06 | Internet Ping + Speed - optional, warns about data use first, result labelled approximate |
 | 07 | WPS + Remote Management hardening guide, generic per-brand steps |
 | 08 | Firmware Update guide - official firmware only, backup warning, never auto-updates |
+| 09 | Watch Mode - logs devices that JOIN or LEAVE (time, MAC, IP only) |
+| 10 | IPv6 Exposure Check - this device's global IPv6 + firewall advice, nobody else probed |
+| 11 | mDNS Devices - passive listening only, names printers/cameras/TVs, sends nothing |
+| 12 | Compare Two Saved Reports - score, ports and device changes |
 
 Router brand fingerprinting covers TP-Link, Tenda, Huawei, ZTE,
 MikroTik, D-Link, ASUS, Netgear, Linksys, Xiaomi, Mercusys,
@@ -74,13 +78,34 @@ TOTOLINK, FiberHome, Nokia, Zyxel, Cisco, Ubiquiti, Ruijie, Cudy
 and Netis - from the public HTTP title/headers only. With no
 evidence the brand is reported as **Unknown**, never guessed.
 
-Reports export as English **TXT** and/or **JSON**, with every
-finding, its deduction, and its fix.
+The full check also verifies the **HTTPS admin page**: whether
+HTTPS is offered (port 443/8443) and whether plain HTTP redirects
+to it, with a finding and fix either way.
+
+Reports export as English **TXT**, **JSON** and/or **Markdown**
+(`.md`, ready to paste into a GitHub issue), with every finding,
+its deduction, and its fix. The boxed TXT report stays aligned at
+every terminal width from 40 to 78 columns.
+
+**Android/Termux fallbacks (v3.2.0):** when the ARP table is
+blocked (common without root), device discovery falls back to a
+ping sweep and explains why the list may be short. Gateway
+detection tries `/proc/net/route`, `ip route`, `ip route get`,
+Android `getprop` DHCP gateway and `termux-wifi-connectioninfo`
+before asking you. The ping sweep reads the **real netmask**
+instead of assuming /24, with a safety limit of 1024 hosts.
+
+**MAC vendors:** a small built-in table, plus optional `oui.txt`
+next to the script. Replace it with the official IEEE `oui.txt`
+for a much larger offline database - no network lookup is made,
+and no match stays **Unknown**.
 
 ## Requirements
 
 - Python 3.8 or newer. No third-party packages.
-- Works on Kali Linux, Kali NetHunter and Arch Linux.
+- Works on Kali Linux, Kali NetHunter, Arch Linux and
+  Termux (Android). Android fallbacks are built in - see
+  Honest limits.
 
 ## Installation
 
@@ -98,7 +123,7 @@ python3 wifi_homeguard.py
 
 ## Usage
 
-Interactive menu (ISF-style, numbered 01-08, 00 Exit):
+Interactive menu (ISF-style, numbered 01-12, 00 Exit):
 
 ```bash
 python3 wifi_homeguard.py
@@ -162,6 +187,49 @@ python3 wifi_homeguard.py --guide wps
 python3 wifi_homeguard.py --guide firmware
 ```
 
+Watch mode (logs join/leave alerts, Ctrl-C to stop):
+
+```bash
+python3 wifi_homeguard.py --watch --watch-interval 60
+```
+
+IPv6 exposure check (this device only):
+
+```bash
+python3 wifi_homeguard.py --ipv6
+```
+
+Passive mDNS device naming (sends nothing):
+
+```bash
+python3 wifi_homeguard.py --mdns
+```
+
+HTTPS admin page check:
+
+```bash
+python3 wifi_homeguard.py --https-admin --router 192.168.0.1
+```
+
+Compare two saved JSON reports:
+
+```bash
+python3 wifi_homeguard.py --compare old-report.json new-report.json
+```
+
+Markdown report for a GitHub issue:
+
+```bash
+python3 wifi_homeguard.py --full --report md
+```
+
+Config file (see `wifi-homeguard.example.json`; command-line
+options always win over the config):
+
+```bash
+python3 wifi_homeguard.py --config wifi-homeguard.example.json --full
+```
+
 Skip the authorization prompt only on your own network:
 
 ```bash
@@ -175,9 +243,18 @@ python3 wifi_homeguard.py --full --authorize
   TCP result.
 - Device discovery can miss sleeping or powered-off devices.
   Wake devices and run the ping sweep for a fuller list.
-- MAC vendor names come from a small offline table and are hints
-  only. MAC addresses can be spoofed or randomized; unknown
-  vendors are reported as Unknown.
+- MAC vendor names come from a small offline table (or your own
+  larger `oui.txt`) and are hints only. MAC addresses can be
+  spoofed or randomized; unknown vendors are reported as Unknown.
+- On Android/Termux without root, the ARP table and gateway
+  lookup are often blocked. The tool falls back to a ping sweep
+  and extra gateway methods and says so, but swept devices show
+  MAC Unknown because Android hides MAC addresses from apps.
+- mDNS listening is passive and IPv4-only; Android may block
+  multicast listening, so an empty result means "nothing heard",
+  not "no devices".
+- The ping sweep is safety-capped at 1024 hosts, so on a very
+  large subnet only the hosts closest to the router are swept.
 - The WPA2/WPA3 type often cannot be detected from the client
   device. When it cannot, the tool says so instead of guessing.
 - The speed test is approximate and uses about 5 MB of data.

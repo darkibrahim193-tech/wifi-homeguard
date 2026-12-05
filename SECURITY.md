@@ -2,7 +2,7 @@
 
 ## Supported version
 
-WiFi-HomeGuard v3.0.0 is the current release.
+WiFi-HomeGuard v3.2.0 is the current release.
 
 ## Reporting a vulnerability
 
@@ -20,5 +20,9 @@ network details in a report.
 
 WiFi-HomeGuard is a defensive checker for your own home router and
 network. It never tries router logins or default credentials, never
-brute-forces, and refuses public IP targets. Reports of misuse
+brute-forces, and refuses public IP targets. The HTTPS admin check
+sends two plain GET requests with no credentials. mDNS discovery is
+passive listening only - it sends nothing. The IPv6 check reads
+only this device's own addresses. Watch mode logs only the time,
+MAC and IP of joining/leaving devices, locally. Reports of misuse
 features being requested will be declined.

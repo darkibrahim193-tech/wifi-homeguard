@@ -1,0 +1,8 @@
+{
+  "known_file": "~/.wifi-homeguard-known.json",
+  "interval": 60,
+  "output_dir": ".",
+  "router": "192.168.0.1",
+  "sweep": false,
+  "watch_log": "~/.wifi-homeguard-watch.log"
+}

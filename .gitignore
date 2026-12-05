@@ -5,3 +5,7 @@ known_devices.json
 wifi-homeguard-report-*.txt
 wifi-homeguard-report-*.json
 reports/
+wifi-homeguard-report-*.md
+.wifi-homeguard-watch.log
+wifi-homeguard-watch.log
+wifi-homeguard.json
